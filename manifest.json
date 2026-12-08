@@ -1,0 +1,16 @@
+{
+    "name": "placeholder",
+    "description": "Hub directory for jf worker commands — worker-key passed as CLI arg",
+    "filterCriteria": {
+        "artifactFilterCriteria": {
+            "repoKeys": []
+        }
+    },
+    "secrets": {},
+    "sourceCodePath": "./worker.ts",
+    "action": "AFTER_CREATE",
+    "enabled": false,
+    "debug": false,
+    "projectKey": "",
+    "application": "artifactory"
+}

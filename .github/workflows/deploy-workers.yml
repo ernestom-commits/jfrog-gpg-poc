@@ -1,0 +1,65 @@
+name: Deploy JFrog Workers
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Deploys both workers to your JFrog instance using the JFrog CLI.
+#
+# Run this once after forking to wire up the platform enforcement layer.
+# Re-run any time you update worker source code.
+#
+# Required repository secrets:
+#   JF_ACCESS_TOKEN   JFrog access token with Workers admin permissions
+#
+# Required repository variables:
+#   JF_URL            https://your-instance.jfrog.io
+# ─────────────────────────────────────────────────────────────────────────────
+
+on:
+  workflow_dispatch:
+    inputs:
+      worker:
+        description: "Which worker to deploy"
+        required: true
+        default: both
+        type: choice
+        options:
+          - both
+          - gpg-signature-gate
+          - gpg-signature-verify
+
+jobs:
+  deploy:
+    name: "Deploy ${{ github.event.inputs.worker }}"
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup JFrog CLI
+        uses: jfrog/setup-jfrog-cli@v4
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+
+      - name: Deploy gpg-signature-gate
+        if: github.event.inputs.worker == 'both' || github.event.inputs.worker == 'gpg-signature-gate'
+        working-directory: gpg-signature-gate
+        run: |
+          jf worker deploy .
+          echo "gpg-signature-gate deployed"
+
+      - name: Deploy gpg-signature-verify
+        if: github.event.inputs.worker == 'both' || github.event.inputs.worker == 'gpg-signature-verify'
+        working-directory: gpg-signature-verify
+        run: |
+          jf worker deploy .
+          echo "gpg-signature-verify deployed"
+
+      - name: Verify deployment
+        run: |
+          echo "## Deployed workers" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          jf worker list 2>/dev/null | grep -E "gpg-signature" | while read line; do
+            echo "- $line" >> "$GITHUB_STEP_SUMMARY"
+          done || echo "Run \`jf worker list\` locally to verify." >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Next: run the **GPG Signature** demo workflow with \`sign_mode=valid\`." >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,228 @@
+name: GPG Signature — Sign, Upload, and Verify
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Demo story:
+#   This workflow closes the cryptographic gap left by the two JFrog Workers
+#   (gpg-signature-gate + gpg-signature-verify). Those workers enforce upload
+#   ORDER and stamp an audit trail, but they cannot run gpg --verify inside
+#   the platform. This CI step does.
+#
+#   Job 1 — sign-and-upload:
+#     Creates a test artifact, signs it with the demo GPG key, uploads the
+#     .asc first (gate passes), then uploads the artifact (gate passes).
+#     Demonstrates the full signed-upload flow.
+#
+#   Job 2 — gpg-verify:
+#     Downloads the artifact and its .asc from Artifactory.
+#     Imports the trusted public key (from repository secrets).
+#     Runs `gpg --verify` — cryptographic RSA/EdDSA check.
+#     On PASS → stamps gpg.ci.verified=true on the artifact.
+#     On FAIL → fails the pipeline; artifact is not promoted.
+#
+#   Run with sign_mode=valid   → gpg --verify PASSES → gpg.ci.verified=true
+#   Run with sign_mode=tamper  → artifact bytes changed post-sign → gpg --verify FAILS
+#   Run with sign_mode=no_sig  → no .asc uploaded → platform gate returns HTTP 409
+#
+# Required repository secrets:
+#   JF_ACCESS_TOKEN    JFrog access token with read/write on the target repo
+#   GPG_SIGNING_KEY    ASCII-armored private key (gpg --armor --export-secret-keys <id>)
+#   GPG_PUBLIC_KEY     ASCII-armored public key  (gpg --armor --export <id>)
+#
+# Required repository variables:
+#   JF_URL             https://your-instance.jfrog.io
+#   JF_REPO            Target generic-local repository key
+# ─────────────────────────────────────────────────────────────────────────────
+
+on:
+  workflow_dispatch:
+    inputs:
+      sign_mode:
+        description: "Signing mode — controls what the verify job sees"
+        required: true
+        default: valid
+        type: choice
+        options:
+          - valid    # sign correctly → gpg --verify passes
+          - tamper   # sign then modify artifact → gpg --verify fails
+          - no_sig   # skip .asc upload → platform gate blocks with HTTP 409
+      artifact_version:
+        description: "Version tag stamped into the artifact content"
+        required: false
+        default: "1.0.0"
+
+env:
+  JF_REPO: ${{ vars.JF_REPO }}
+  DEMO_PATH: gpg-ci-demo/${{ github.run_id }}
+  ARTIFACT: demo-artifact-${{ github.event.inputs.artifact_version }}.txt
+
+jobs:
+  # ── Job 1: Sign and upload ─────────────────────────────────────────────────
+  sign-and-upload:
+    name: "Sign & Upload (${{ github.event.inputs.sign_mode }})"
+    runs-on: ubuntu-latest
+
+    outputs:
+      artifact_path: ${{ env.DEMO_PATH }}/${{ env.ARTIFACT }}
+      upload_status: ${{ steps.upload_artifact.outputs.status }}
+
+    steps:
+      - name: Setup JFrog CLI
+        uses: jfrog/setup-jfrog-cli@v4
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+
+      - name: Import GPG signing key
+        if: github.event.inputs.sign_mode != 'no_sig'
+        env:
+          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
+        run: |
+          echo "$GPG_SIGNING_KEY" | gpg --batch --import
+          KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^sec/{print $5; exit}')
+          echo "KEY_ID=$KEY_ID" >> "$GITHUB_ENV"
+          echo "Signing key imported: $KEY_ID"
+
+      - name: Create test artifact
+        run: |
+          cat > "$ARTIFACT" <<EOF
+          JFrog Workers GPG PoC — demo artifact
+          Version : ${{ github.event.inputs.artifact_version }}
+          Run     : ${{ github.run_id }}
+          SHA     : ${{ github.sha }}
+          Date    : $(date -u +%Y-%m-%dT%H:%M:%SZ)
+          EOF
+          echo "Artifact content:"
+          cat "$ARTIFACT"
+
+      - name: Sign artifact
+        if: github.event.inputs.sign_mode != 'no_sig'
+        run: |
+          gpg --batch --yes --armor \
+            --local-user "$KEY_ID" \
+            --detach-sign "$ARTIFACT"
+          echo "Signature created: ${ARTIFACT}.asc"
+          gpg --verify "${ARTIFACT}.asc" "$ARTIFACT" && echo "Local verify: GOOD"
+
+      - name: Tamper with artifact (tamper mode only)
+        if: github.event.inputs.sign_mode == 'tamper'
+        run: |
+          echo "TAMPERED — this line was injected after signing" >> "$ARTIFACT"
+          echo "Artifact tampered. gpg --verify will now fail."
+          cat "$ARTIFACT"
+
+      - name: Upload .asc to Artifactory
+        if: github.event.inputs.sign_mode != 'no_sig'
+        run: |
+          jf rt upload "${ARTIFACT}.asc" "${JF_REPO}/${DEMO_PATH}/"
+          echo "Uploaded: ${DEMO_PATH}/${ARTIFACT}.asc"
+
+      - name: Upload artifact to Artifactory
+        id: upload_artifact
+        run: |
+          HTTP_STATUS=0
+          if jf rt upload "$ARTIFACT" "${JF_REPO}/${DEMO_PATH}/"; then
+            echo "status=uploaded" >> "$GITHUB_OUTPUT"
+            echo "Uploaded: ${DEMO_PATH}/${ARTIFACT}"
+          else
+            # 409 from gate = no .asc was present (no_sig mode)
+            echo "status=blocked" >> "$GITHUB_OUTPUT"
+            echo ""
+            echo "Upload blocked by gpg-signature-gate worker (UPLOAD_STOP)."
+            echo "No .asc was present in the repo — this is the expected no_sig outcome."
+          fi
+
+      - name: Upload summary
+        run: |
+          echo "## Sign & Upload" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Mode | \`${{ github.event.inputs.sign_mode }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Repo | \`${JF_REPO}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Path | \`${DEMO_PATH}/${ARTIFACT}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Upload | \`${{ steps.upload_artifact.outputs.status }}\` |" >> "$GITHUB_STEP_SUMMARY"
+
+  # ── Job 2: GPG verify ──────────────────────────────────────────────────────
+  gpg-verify:
+    name: "GPG Verify (cryptographic)"
+    runs-on: ubuntu-latest
+    needs: sign-and-upload
+    if: needs.sign-and-upload.outputs.upload_status == 'uploaded'
+
+    steps:
+      - name: Setup JFrog CLI
+        uses: jfrog/setup-jfrog-cli@v4
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+
+      - name: Import trusted public key
+        env:
+          GPG_PUBLIC_KEY: ${{ secrets.GPG_PUBLIC_KEY }}
+        run: |
+          echo "$GPG_PUBLIC_KEY" | gpg --batch --import
+          gpg --list-keys
+          FINGERPRINT=$(gpg --list-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+          echo "TRUSTED_FPR=$FINGERPRINT" >> "$GITHUB_ENV"
+          echo "Trusted key imported: $FINGERPRINT"
+
+      - name: Download artifact and signature from Artifactory
+        run: |
+          mkdir -p verify
+          jf rt curl -s -XGET "/${JF_REPO}/${DEMO_PATH}/${ARTIFACT}"     -o "verify/${ARTIFACT}"
+          jf rt curl -s -XGET "/${JF_REPO}/${DEMO_PATH}/${ARTIFACT}.asc"  -o "verify/${ARTIFACT}.asc"
+          ls -lh verify/
+
+      - name: Verify GPG signature
+        id: verify
+        run: |
+          echo "Running: gpg --verify verify/${ARTIFACT}.asc verify/${ARTIFACT}"
+          if gpg --verify "verify/${ARTIFACT}.asc" "verify/${ARTIFACT}"; then
+            echo "result=pass" >> "$GITHUB_OUTPUT"
+            echo "VERIFY_MSG=GOOD signature — artifact is intact and signed by trusted key" >> "$GITHUB_ENV"
+          else
+            echo "result=fail" >> "$GITHUB_OUTPUT"
+            echo "VERIFY_MSG=BAD signature — artifact may have been tampered with or signed by untrusted key" >> "$GITHUB_ENV"
+            # Do not exit yet — stamp the failed result first, then fail the job
+          fi
+
+      - name: Stamp verification result on artifact
+        env:
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+        run: |
+          RESULT="${{ steps.verify.outputs.result }}"
+          TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          if [ "$RESULT" = "pass" ]; then
+            PROPS="gpg.ci.verified=true;gpg.ci.verified_at=${TIMESTAMP};gpg.ci.trusted_fpr=${TRUSTED_FPR};gpg.ci.workflow_run=${{ github.run_id }}"
+          else
+            PROPS="gpg.ci.verified=false;gpg.ci.verified_at=${TIMESTAMP};gpg.ci.failure=signature_invalid_or_untrusted;gpg.ci.workflow_run=${{ github.run_id }}"
+          fi
+
+          jf rt curl -XPUT "/api/storage/${JF_REPO}/${DEMO_PATH}/${ARTIFACT}?properties=${PROPS}"
+          echo "Properties stamped: $PROPS"
+
+      - name: Verify summary
+        run: |
+          echo "## GPG Verify" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Result | \`${{ steps.verify.outputs.result }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Trusted key | \`${TRUSTED_FPR}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Artifact | \`${DEMO_PATH}/${ARTIFACT}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Message | ${VERIFY_MSG} |" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail pipeline on bad signature
+        if: steps.verify.outputs.result == 'fail'
+        run: |
+          echo ""
+          echo "GPG VERIFICATION FAILED"
+          echo "$VERIFY_MSG"
+          echo ""
+          echo "The artifact was NOT promoted. Inspect the artifact and .asc in:"
+          echo "  ${JF_REPO}/${DEMO_PATH}/"
+          echo ""
+          echo "Check gpg.ci.verified on the artifact for the stamped failure reason."
+          exit 1

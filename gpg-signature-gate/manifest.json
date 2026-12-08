@@ -1,0 +1,16 @@
+{
+  "name": "gpg-signature-gate",
+  "description": "BEFORE_UPLOAD: blocks artifact uploads if the matching .asc signature file is not already in the repo",
+  "filterCriteria": {
+    "artifactFilterCriteria": {
+      "repoKeys": ["demo-generic-local"]
+    }
+  },
+  "secrets": {},
+  "sourceCodePath": "./worker.ts",
+  "action": "BEFORE_UPLOAD",
+  "enabled": true,
+  "debug": false,
+  "projectKey": "",
+  "application": "artifactory"
+}

@@ -1,0 +1,12 @@
+{
+    "name": "sbom-promoter",
+    "description": "Manifest for jf worker commands",
+    "filterCriteria": {"artifactFilterCriteria": {"repoKeys": ["demo-sbom-local"]}},
+    "secrets": {},
+    "sourceCodePath": "./worker.ts",
+    "action": "AFTER_CREATE",
+    "enabled": true,
+    "debug": false,
+    "projectKey": "",
+    "application": "artifactory"
+}

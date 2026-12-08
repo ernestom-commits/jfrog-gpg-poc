@@ -1,0 +1,12 @@
+{
+    "name": "curation-immaturity-notify",
+    "description": "Manifest for jf worker commands",
+    "filterCriteria": {"artifactFilterCriteria": {"repoKeys": []}},
+    "secrets": {},
+    "sourceCodePath": "./worker.ts",
+    "action": "BEFORE_DOWNLOAD",
+    "enabled": true,
+    "debug": false,
+    "projectKey": "",
+    "application": "artifactory"
+}
