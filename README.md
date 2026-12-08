@@ -8,24 +8,38 @@ Closes **NIST SP 800-218 Requirement 4.1.5.3** — *establish and follow procedu
 
 ## Architecture
 
-```
-Developer
-  │
-  ├─ gpg --detach-sign artifact  →  artifact.asc
-  ├─ Upload artifact.asc  (signature — always allowed)
-  └─ Upload artifact      ──► BEFORE_UPLOAD worker checks for .asc
-                                  found  → UPLOAD_PROCEED
-                                  missing → UPLOAD_STOP (HTTP 409)
+```mermaid
+flowchart TD
+    subgraph DEV["🧑‍💻 Developer"]
+        A[Create artifact] --> B[gpg --detach-sign\nproduces artifact.asc]
+        B --> C[Upload artifact.asc\nto Artifactory]
+        C --> D[Upload artifact\nto Artifactory]
+    end
 
-After artifact lands:
-  └─ AFTER_CREATE worker stamps audit properties
-       gpg.signed · gpg.verified_at · gpg.method · gpg.signature_key
+    subgraph PLATFORM["⚙️ JFrog Platform — Workers"]
+        E{"BEFORE_UPLOAD\ngpg-signature-gate\n.asc present?"}
+        F[UPLOAD_PROCEED\nartifact lands in repo]
+        G[UPLOAD_STOP\nHTTP 409 — blocked]
+        H[AFTER_CREATE\ngpg-signature-verify\nstamps audit properties]
+        I["gpg.signed=true\ngpg.verified_at\ngpg.method=presence-only\ngpg.signature_key"]
+    end
 
-CI Pipeline (this repo):
-  └─ Downloads artifact + .asc from Artifactory
-  └─ gpg --verify  (RSA/EdDSA check against trusted public key)
-       pass → gpg.ci.verified=true stamped on artifact
-       fail → pipeline fails; artifact not promoted
+    subgraph CI["🔁 CI Pipeline — GitHub Actions"]
+        J[Download artifact + .asc\nfrom Artifactory]
+        K[gpg --verify\nRSA/EdDSA check]
+        L["✅ gpg.ci.verified=true\ntrusted_fpr stamped"]
+        M["❌ gpg.ci.verified=false\npipeline fails · no promotion"]
+    end
+
+    D --> E
+    E -->|yes| F
+    E -->|no| G
+    F --> H
+    H --> I
+    I --> J
+    J --> K
+    K -->|pass| L
+    K -->|fail| M
 ```
 
 ### Why three layers?
